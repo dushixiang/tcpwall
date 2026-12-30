@@ -3,14 +3,15 @@ package main
 import (
 	"flag"
 	"fmt"
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
-	"github.com/google/gopacket/pcap"
 	"log"
 	"net"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+	"github.com/google/gopacket/pcap"
 )
 
 var ethernet = flag.String("i", "", "interface")
@@ -23,22 +24,22 @@ var srcPort = flag.Int("sport", 0, "src port")
 var dstPort = flag.Int("dport", 0, "dst port")
 var timeout = flag.Int("timeout", 0, "timeout")
 
-func init() {
-	flag.Parse()
-	if len(*ethernet) == 0 {
-		devs, err := pcap.FindAllDevs()
-		if err != nil {
-			log.Fatal(err)
-		}
-		if len(devs) == 0 {
-			log.Fatal("interface is not found,please select the interface manually.")
-		}
-		*ethernet = devs[0].Name
+func selectInterface() {
+	if len(*ethernet) != 0 {
+		return
 	}
+	devs, err := pcap.FindAllDevs()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if len(devs) == 0 {
+		log.Fatal("interface is not found,please select the interface manually.")
+	}
+	*ethernet = devs[0].Name
 }
 
 func wall() error {
-
+	selectInterface()
 	fmt.Printf("tcpwall linsten on %v\r\n", *ethernet)
 
 	var handle *pcap.Handle
@@ -121,32 +122,15 @@ func wall() error {
 
 func capture(packetSource *gopacket.PacketSource, handle *pcap.Handle) error {
 	for packet := range packetSource.Packets() {
-		ethLayer := packet.Layer(layers.LayerTypeEthernet)
-		if ethLayer == nil {
-			continue
-		}
-		eth := ethLayer.(*layers.Ethernet)
-		ipv4Layer := packet.Layer(layers.LayerTypeIPv4)
-		if ipv4Layer == nil {
-			continue
-		}
-		ip := ipv4Layer.(*layers.IPv4)
-		tcpLayer := packet.Layer(layers.LayerTypeTCP)
-		if tcpLayer == nil {
-			continue
-		}
-		tcp := tcpLayer.(*layers.TCP)
-
-		if tcp.SYN || tcp.FIN || tcp.RST {
+		srcMac, dstMac, srcIP, dstIP, sp, dp, ack, window, ok := endpointFromPacket(packet)
+		if !ok {
 			continue
 		}
 
 		for i := 0; i < *number; i++ {
-
-			seq := tcp.Ack + uint32(i)*uint32(tcp.Window)
-
-			err := SendRST(eth.DstMAC, eth.SrcMAC, ip.DstIP, ip.SrcIP, tcp.DstPort, tcp.SrcPort, seq, handle)
-			if err != nil {
+			seq := ack + uint32(i)*uint32(window)
+			// Spoof RST as coming from the packet destination back to the source.
+			if err := SendRST(dstMac, srcMac, dstIP, srcIP, dp, sp, seq, handle); err != nil {
 				return err
 			}
 		}
@@ -156,86 +140,24 @@ func capture(packetSource *gopacket.PacketSource, handle *pcap.Handle) error {
 
 func SendSYN(srcIp, dstIp net.IP, srcPort, dstPort layers.TCPPort, seq uint32, handle *pcap.Handle) error {
 	log.Printf("send %v:%v > %v:%v [SYN] seq %v", srcIp.String(), srcPort.String(), dstIp.String(), dstPort.String(), seq)
-	iPv4 := layers.IPv4{
-		SrcIP:    srcIp,
-		DstIP:    dstIp,
-		Version:  4,
-		TTL:      64,
-		Protocol: layers.IPProtocolTCP,
-	}
-
-	tcp := layers.TCP{
-		SrcPort: srcPort,
-		DstPort: dstPort,
-		Seq:     seq,
-		SYN:     true,
-	}
-
-	if err := tcp.SetNetworkLayerForChecksum(&iPv4); err != nil {
-		return err
-	}
-
-	buffer := gopacket.NewSerializeBuffer()
-	options := gopacket.SerializeOptions{
-		FixLengths:       true,
-		ComputeChecksums: true,
-	}
-	if err := gopacket.SerializeLayers(buffer, options, &tcp); err != nil {
-		return err
-	}
-
-	err := handle.WritePacketData(buffer.Bytes())
+	raw, err := buildSYNPacket(srcIp, dstIp, srcPort, dstPort, seq)
 	if err != nil {
 		return err
 	}
-	return nil
+	return handle.WritePacketData(raw)
 }
 
 func SendRST(srcMac, dstMac net.HardwareAddr, srcIp, dstIp net.IP, srcPort, dstPort layers.TCPPort, seq uint32, handle *pcap.Handle) error {
 	log.Printf("send %v:%v > %v:%v [RST] seq %v", srcIp.String(), srcPort.String(), dstIp.String(), dstPort.String(), seq)
-
-	eth := layers.Ethernet{
-		SrcMAC:       srcMac,
-		DstMAC:       dstMac,
-		EthernetType: layers.EthernetTypeIPv4,
-	}
-
-	iPv4 := layers.IPv4{
-		SrcIP:    srcIp,
-		DstIP:    dstIp,
-		Version:  4,
-		TTL:      64,
-		Protocol: layers.IPProtocolTCP,
-	}
-
-	tcp := layers.TCP{
-		SrcPort: srcPort,
-		DstPort: dstPort,
-		Seq:     seq,
-		RST:     true,
-	}
-
-	if err := tcp.SetNetworkLayerForChecksum(&iPv4); err != nil {
-		return err
-	}
-
-	buffer := gopacket.NewSerializeBuffer()
-	options := gopacket.SerializeOptions{
-		FixLengths:       true,
-		ComputeChecksums: true,
-	}
-	if err := gopacket.SerializeLayers(buffer, options, &eth, &iPv4, &tcp); err != nil {
-		return err
-	}
-
-	err := handle.WritePacketData(buffer.Bytes())
+	raw, err := buildRSTPacket(srcMac, dstMac, srcIp, dstIp, srcPort, dstPort, seq)
 	if err != nil {
 		return err
 	}
-	return nil
+	return handle.WritePacketData(raw)
 }
 
 func main() {
+	flag.Parse()
 	if err := wall(); err != nil {
 		log.Fatal(err)
 	}
